@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{Action, App, Keystroke, Platform, SharedString};
 
 /// A menu of the application, either a main menu or a submenu
@@ -105,10 +107,20 @@ pub enum MenuItem {
         /// one, the item shows the keymap's binding for its action, if any
         key_equivalent: Option<Keystroke>,
 
-        /// The name of a system image shown beside the item (on macOS, an
-        /// `NSImage` name such as `NSGoLeftTemplate`)
-        icon: Option<SharedString>,
+        /// The image shown beside the item, if any
+        icon: Option<MenuIcon>,
     },
+}
+
+/// An image shown beside a menu item
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuIcon {
+    /// A system image, by name (on macOS, an `NSImage` name such as
+    /// `NSGoLeftTemplate`)
+    Named(SharedString),
+    /// An encoded image (PNG, or any format the platform's images read),
+    /// drawn at the menu's icon size
+    Image(Arc<[u8]>),
 }
 
 impl MenuItem {
@@ -215,7 +227,18 @@ impl MenuItem {
     /// Only for [`MenuItem::Action`], otherwise, will be ignored
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
         if let MenuItem::Action { icon, .. } = &mut self {
-            *icon = Some(name.into());
+            *icon = Some(MenuIcon::Named(name.into()));
+        }
+        self
+    }
+
+    /// Set the image shown beside this menu item, from its encoded bytes
+    /// (PNG, or any format the platform's images read)
+    ///
+    /// Only for [`MenuItem::Action`], otherwise, will be ignored
+    pub fn image(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
+        if let MenuItem::Action { icon, .. } = &mut self {
+            *icon = Some(MenuIcon::Image(bytes.into()));
         }
         self
     }
@@ -315,8 +338,8 @@ pub enum OwnedMenuItem {
         /// The item's own shortcut, if it has one
         key_equivalent: Option<Keystroke>,
 
-        /// The name of the system image shown beside the item, if any
-        icon: Option<SharedString>,
+        /// The image shown beside the item, if any
+        icon: Option<MenuIcon>,
     },
 }
 

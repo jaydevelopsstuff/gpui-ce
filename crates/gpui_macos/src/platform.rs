@@ -17,16 +17,18 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor,
-    KeyContext, Keymap, MacActivationPolicy, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Result, SharedString, SystemMenuType, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    KeyContext, Keymap, MacActivationPolicy, Menu, MenuIcon, MenuItem, OsMenu, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, Result, SharedString, SystemMenuType, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSControlStateValueOn, NSCursor, NSDocumentController, NSEventModifierFlags, NSImage, NSMenu,
@@ -36,8 +38,8 @@ use objc2_app_kit::{
 #[cfg(feature = "screen-capture")]
 use objc2_foundation::NSOperatingSystemVersion;
 use objc2_foundation::{
-    NSArray, NSAutoreleasePool, NSBundle, NSInteger, NSNotification, NSNotificationCenter,
-    NSNumber, NSObjectProtocol, NSProcessInfo, NSString, NSUInteger, NSURL, NSUserDefaults,
+    NSArray, NSAutoreleasePool, NSBundle, NSData, NSInteger, NSNotification, NSNotificationCenter,
+    NSNumber, NSObjectProtocol, NSProcessInfo, NSSize, NSString, NSUInteger, NSURL, NSUserDefaults,
 };
 use parking_lot::Mutex;
 use ptr::null_mut;
@@ -399,9 +401,7 @@ impl MacPlatform {
                     Some(gpui::OsAction::Redo) => Some(objc2::sel!(handleGPUIMenuItem:)),
                     // AppKit's own items: the app or the key window handles
                     // and validates them, as in any Cocoa app
-                    Some(gpui::OsAction::About) => {
-                        Some(objc2::sel!(orderFrontStandardAboutPanel:))
-                    }
+                    Some(gpui::OsAction::About) => Some(objc2::sel!(orderFrontStandardAboutPanel:)),
                     Some(gpui::OsAction::Hide) => Some(objc2::sel!(hide:)),
                     Some(gpui::OsAction::HideOthers) => Some(objc2::sel!(hideOtherApplications:)),
                     Some(gpui::OsAction::ShowAll) => Some(objc2::sel!(unhideAllApplications:)),
@@ -467,9 +467,20 @@ impl MacPlatform {
                     item.setState(NSControlStateValueOn);
                 }
                 item.setEnabled(!*disabled);
-                if let Some(icon) = icon
-                    && let Some(image) = NSImage::imageNamed(&ns_string(icon))
-                {
+                let image = match icon {
+                    Some(MenuIcon::Named(name)) => NSImage::imageNamed(&ns_string(name)),
+                    Some(MenuIcon::Image(bytes)) => {
+                        let data = NSData::with_bytes(bytes);
+                        let image = NSImage::initWithData(NSImage::alloc(), &data);
+                        // At the size AppKit draws its own items' images
+                        if let Some(image) = &image {
+                            image.setSize(NSSize::new(16., 16.));
+                        }
+                        image
+                    }
+                    None => None,
+                };
+                if let Some(image) = image {
                     item.setImage(Some(&image));
                 }
 
