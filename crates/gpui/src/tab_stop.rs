@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, ops::Range};
 
 use ::sum_tree::SumTree;
 use collections::FxHashMap;
@@ -13,12 +13,20 @@ pub(crate) struct TabStopMap {
     pub(crate) insertion_history: Vec<TabStopOperation>,
     by_id: FxHashMap<FocusId, TabStopNode>,
     order: SumTree<TabStopNode>,
+    /// The groups still open, each with where it began in
+    /// `insertion_history` if it's a scope
+    open_groups: Vec<Option<usize>>,
+    /// Each closed scope's span of `insertion_history`: the nodes inserted
+    /// within it
+    scopes: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
+    /// A group traversal doesn't leave (see [`TabStopMap::begin_scope`])
+    Scope(TabIndex),
     GroupEnd,
 }
 
@@ -70,6 +78,8 @@ impl Default for TabStopMap {
             insertion_history: Vec::new(),
             by_id: FxHashMap::default(),
             order: SumTree::new(()),
+            open_groups: Vec::new(),
+            scopes: Vec::new(),
         }
     }
 }
@@ -93,51 +103,46 @@ impl TabStopMap {
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
         self.current_path.0.push(tab_index);
+        self.open_groups.push(None);
+    }
+
+    /// Begins a group that `next` and `prev` don't leave: from a node inside
+    /// it (its container's own node included), they go round its tab stops
+    /// only, wrapping at its ends. Within the innermost scope holding the
+    /// focused node when scopes nest. Ended by [`Self::end_group`].
+    pub fn begin_scope(&mut self, tab_index: isize) {
+        self.insertion_history
+            .push(TabStopOperation::Scope(tab_index));
+        self.current_path.0.push(tab_index);
+        self.open_groups.push(Some(self.insertion_history.len()));
     }
 
     pub fn end_group(&mut self) {
         self.insertion_history.push(TabStopOperation::GroupEnd);
         self.current_path.0.pop();
+        if let Some(Some(start)) = self.open_groups.pop() {
+            self.scopes.push(start..self.insertion_history.len());
+        }
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
-        self.current_path.0.clear();
-        self.insertion_history.clear();
-        self.by_id.clear();
-        self.order = SumTree::new(());
     }
 
     pub fn next(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
-        let Some(focused_id) = focused_id else {
-            let first = self.order.first()?;
-            if first.tab_stop {
-                return self.focus_handle_for_order(first);
-            } else {
-                return self
-                    .next_inner(first)
-                    .and_then(|order| self.focus_handle_for_order(order));
-            }
-        };
-
-        let Some(node) = self.tab_node_for_focus_id(focused_id) else {
-            return self.next(None);
-        };
-        let item = self.next_inner(node);
-
-        if let Some(item) = item {
-            self.focus_handle_for_order(&item)
-        } else {
-            self.next(None)
-        }
+        let node = focused_id.and_then(|id| self.tab_node_for_focus_id(id));
+        let scope = node.and_then(|node| self.scope_of(node));
+        node.and_then(|node| self.next_inner(node, scope.as_ref()))
+            .or_else(|| self.first_in(scope.as_ref()))
+            .and_then(|order| self.focus_handle_for_order(order))
     }
 
-    fn next_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
+    fn next_inner(&self, node: &TabStopNode, scope: Option<&Range<usize>>) -> Option<&TabStopNode> {
         let mut cursor = self.order.cursor::<TabStopNode>(());
         cursor.seek(&node, Bias::Left);
         cursor.next();
         while let Some(item) = cursor.item()
-            && !item.tab_stop
+            && !Self::reachable(item, scope)
         {
             cursor.next();
         }
@@ -145,36 +150,29 @@ impl TabStopMap {
         cursor.item()
     }
 
-    pub fn prev(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
-        let Some(focused_id) = focused_id else {
-            let last = self.order.last()?;
-            if last.tab_stop {
-                return self.focus_handle_for_order(last);
-            } else {
-                return self
-                    .prev_inner(last)
-                    .and_then(|order| self.focus_handle_for_order(order));
-            }
-        };
-
-        let Some(node) = self.tab_node_for_focus_id(focused_id) else {
-            return self.prev(None);
-        };
-        let item = self.prev_inner(node);
-
-        if let Some(item) = item {
-            self.focus_handle_for_order(&item)
+    fn first_in(&self, scope: Option<&Range<usize>>) -> Option<&TabStopNode> {
+        let first = self.order.first()?;
+        if Self::reachable(first, scope) {
+            Some(first)
         } else {
-            self.prev(None)
+            self.next_inner(first, scope)
         }
     }
 
-    fn prev_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
+    pub fn prev(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        let node = focused_id.and_then(|id| self.tab_node_for_focus_id(id));
+        let scope = node.and_then(|node| self.scope_of(node));
+        node.and_then(|node| self.prev_inner(node, scope.as_ref()))
+            .or_else(|| self.last_in(scope.as_ref()))
+            .and_then(|order| self.focus_handle_for_order(order))
+    }
+
+    fn prev_inner(&self, node: &TabStopNode, scope: Option<&Range<usize>>) -> Option<&TabStopNode> {
         let mut cursor = self.order.cursor::<TabStopNode>(());
         cursor.seek(&node, Bias::Left);
         cursor.prev();
         while let Some(item) = cursor.item()
-            && !item.tab_stop
+            && !Self::reachable(item, scope)
         {
             cursor.prev();
         }
@@ -182,11 +180,36 @@ impl TabStopMap {
         cursor.item()
     }
 
+    fn last_in(&self, scope: Option<&Range<usize>>) -> Option<&TabStopNode> {
+        let last = self.order.last()?;
+        if Self::reachable(last, scope) {
+            Some(last)
+        } else {
+            self.prev_inner(last, scope)
+        }
+    }
+
+    /// A tab stop, and inside `scope` if there is one.
+    fn reachable(node: &TabStopNode, scope: Option<&Range<usize>>) -> bool {
+        node.tab_stop && scope.is_none_or(|scope| scope.contains(&node.node_insertion_index))
+    }
+
+    /// The innermost scope holding `node`. Scopes nest, so it's the one
+    /// that began last.
+    fn scope_of(&self, node: &TabStopNode) -> Option<Range<usize>> {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.contains(&node.node_insertion_index))
+            .max_by_key(|scope| scope.start)
+            .cloned()
+    }
+
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
         for node in nodes {
             match node {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
+                TabStopOperation::Scope(tab_index) => self.begin_scope(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
             }
         }
@@ -611,5 +634,158 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    /// `count` tab stops at index 0, inserted in order.
+    fn stops(focus_map: &Arc<FocusMap>, map: &mut TabStopMap, count: usize) -> Vec<FocusHandle> {
+        (0..count)
+            .map(|_| {
+                let handle = FocusHandle::new(focus_map).tab_stop(true).tab_index(0);
+                map.insert(&handle);
+                handle
+            })
+            .collect()
+    }
+
+    fn next_id(map: &TabStopMap, from: Option<&FocusHandle>) -> Option<FocusId> {
+        map.next(from.map(|handle| &handle.id))
+            .map(|handle| handle.id)
+    }
+
+    fn prev_id(map: &TabStopMap, from: Option<&FocusHandle>) -> Option<FocusId> {
+        map.prev(from.map(|handle| &handle.id))
+            .map(|handle| handle.id)
+    }
+
+    #[test]
+    fn test_scope_wraps_inside_itself() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        let before = stops(&focus_map, &mut map, 1);
+        map.begin_scope(0);
+        let inside = stops(&focus_map, &mut map, 3);
+        map.end_group();
+        let after = stops(&focus_map, &mut map, 1);
+
+        assert_eq!(next_id(&map, Some(&inside[0])), Some(inside[1].id));
+        assert_eq!(next_id(&map, Some(&inside[1])), Some(inside[2].id));
+        // Wraps round to its first, not on to what follows it
+        assert_eq!(next_id(&map, Some(&inside[2])), Some(inside[0].id));
+        assert_eq!(prev_id(&map, Some(&inside[0])), Some(inside[2].id));
+        assert_eq!(prev_id(&map, Some(&inside[2])), Some(inside[1].id));
+
+        // Outside it, traversal covers the whole map, the scope's stops included.
+        // A group's stops come after its siblings at the group's own tab index
+        // (`test_sibling_groups`), so `after` comes before them
+        assert_eq!(next_id(&map, Some(&before[0])), Some(after[0].id));
+        assert_eq!(next_id(&map, Some(&after[0])), Some(inside[0].id));
+        assert_eq!(prev_id(&map, Some(&before[0])), Some(inside[2].id));
+        assert_eq!(next_id(&map, None), Some(before[0].id));
+    }
+
+    #[test]
+    fn test_scope_entered_from_its_container() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        let outside = stops(&focus_map, &mut map, 1);
+        map.begin_scope(0);
+        // The container's own handle, inserted inside its scope as a div does, not a stop
+        let container = FocusHandle::new(&focus_map);
+        map.insert(&container);
+        let inside = stops(&focus_map, &mut map, 2);
+        map.end_group();
+
+        assert_eq!(next_id(&map, Some(&container)), Some(inside[0].id));
+        assert_eq!(prev_id(&map, Some(&container)), Some(inside[1].id));
+        assert_eq!(next_id(&map, Some(&inside[1])), Some(inside[0].id));
+        assert_ne!(next_id(&map, Some(&inside[1])), Some(outside[0].id));
+    }
+
+    #[test]
+    fn test_scope_skips_non_stops_and_keeps_a_lone_stop() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        map.begin_scope(0);
+        let non_stop = FocusHandle::new(&focus_map).tab_index(0);
+        map.insert(&non_stop);
+        let only = stops(&focus_map, &mut map, 1);
+        map.end_group();
+        let outside = stops(&focus_map, &mut map, 1);
+
+        assert_eq!(next_id(&map, Some(&only[0])), Some(only[0].id));
+        assert_eq!(prev_id(&map, Some(&only[0])), Some(only[0].id));
+        assert_eq!(next_id(&map, Some(&non_stop)), Some(only[0].id));
+        assert_eq!(next_id(&map, Some(&outside[0])), Some(only[0].id));
+    }
+
+    #[test]
+    fn test_scope_with_no_stops_finds_nothing() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        stops(&focus_map, &mut map, 1);
+        map.begin_scope(0);
+        let container = FocusHandle::new(&focus_map);
+        map.insert(&container);
+        map.end_group();
+
+        assert_eq!(next_id(&map, Some(&container)), None);
+        assert_eq!(prev_id(&map, Some(&container)), None);
+    }
+
+    #[test]
+    fn test_nested_scopes_use_the_innermost() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        map.begin_scope(0);
+        let outer = stops(&focus_map, &mut map, 2);
+        map.begin_scope(0);
+        let inner = stops(&focus_map, &mut map, 2);
+        map.end_group();
+        let outer_after = stops(&focus_map, &mut map, 1);
+        map.end_group();
+
+        assert_eq!(next_id(&map, Some(&inner[1])), Some(inner[0].id));
+        assert_eq!(prev_id(&map, Some(&inner[0])), Some(inner[1].id));
+        // The outer scope goes through the inner one's stops (after its own, as a
+        // group's come after its siblings at the same index) and wraps at its ends
+        assert_eq!(next_id(&map, Some(&outer[1])), Some(outer_after[0].id));
+        assert_eq!(next_id(&map, Some(&outer_after[0])), Some(inner[0].id));
+        assert_eq!(prev_id(&map, Some(&outer[0])), Some(inner[1].id));
+    }
+
+    #[test]
+    fn test_sibling_scopes_with_equal_indices_stay_apart() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        map.begin_scope(0);
+        let first = stops(&focus_map, &mut map, 2);
+        map.end_group();
+        // Same tab index, so the same path: told apart by where they were inserted
+        map.begin_scope(0);
+        let second = stops(&focus_map, &mut map, 2);
+        map.end_group();
+
+        assert_eq!(next_id(&map, Some(&first[1])), Some(first[0].id));
+        assert_eq!(next_id(&map, Some(&second[1])), Some(second[0].id));
+        assert_eq!(prev_id(&map, Some(&second[0])), Some(second[1].id));
+    }
+
+    #[test]
+    fn test_scope_survives_replay() {
+        let focus_map = Arc::new(FocusMap::default());
+        let mut map = TabStopMap::default();
+        let outside = stops(&focus_map, &mut map, 1);
+        map.begin_scope(0);
+        let inside = stops(&focus_map, &mut map, 2);
+        map.end_group();
+
+        // A cached view's operations replayed into the next frame's map, after other content
+        let mut next_frame = TabStopMap::default();
+        let other = stops(&focus_map, &mut next_frame, 1);
+        next_frame.replay(&map.insertion_history);
+
+        assert_eq!(next_id(&next_frame, Some(&inside[1])), Some(inside[0].id));
+        assert_eq!(prev_id(&next_frame, Some(&inside[0])), Some(inside[1].id));
+        assert_eq!(next_id(&next_frame, Some(&other[0])), Some(outside[0].id));
     }
 }

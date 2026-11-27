@@ -2413,7 +2413,11 @@ impl Window {
         self.focus_enabled = false;
     }
 
-    /// Move focus to next tab stop.
+    /// Move focus to next tab stop, wrapping round to the first. Within the
+    /// innermost tab scope holding the focused element, if there is one
+    /// ([`InteractiveElement::tab_scope`]).
+    ///
+    /// [`InteractiveElement::tab_scope`]: crate::InteractiveElement::tab_scope
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
@@ -2424,7 +2428,11 @@ impl Window {
         }
     }
 
-    /// Move focus to previous tab stop.
+    /// Move focus to previous tab stop, wrapping round to the last. Within
+    /// the innermost tab scope holding the focused element, if there is one
+    /// ([`InteractiveElement::tab_scope`]).
+    ///
+    /// [`InteractiveElement::tab_scope`]: crate::InteractiveElement::tab_scope
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
@@ -4523,6 +4531,19 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Executes the given closure within the context of a tab scope: a tab
+    /// group that [`Self::focus_next`] and [`Self::focus_prev`] don't leave
+    /// while focus is inside it (see [`InteractiveElement::tab_scope`]).
+    ///
+    /// [`InteractiveElement::tab_scope`]: crate::InteractiveElement::tab_scope
+    #[inline]
+    pub fn with_tab_scope<R>(&mut self, index: isize, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.next_frame.tab_stops.begin_scope(index);
+        let result = f(self);
+        self.next_frame.tab_stops.end_group();
+        result
     }
 
     /// Defers the drawing of the given element, scheduling it to be painted on top of the currently-drawn tree

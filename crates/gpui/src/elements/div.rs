@@ -1005,6 +1005,17 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Designate this div as a "tab scope": a [tab group](Self::tab_group) that
+    /// [`Window::focus_next`] and [`Window::focus_prev`] don't leave. While focus is
+    /// on an element inside it (or on this element itself, if it's focusable),
+    /// they go round the tab stops inside it only, wrapping at its ends, as focus
+    /// stays in a dialog. Within the innermost scope when scopes nest. Outside every
+    /// scope, traversal is unchanged and covers the whole window.
+    fn tab_scope(mut self) -> Self {
+        self.interactivity().tab_scope = true;
+        self.tab_group()
+    }
+
     /// Set the keymap context for this element. This will be used to determine
     /// which action to dispatch from the keymap.
     fn key_context<C, E>(mut self, key_context: C) -> Self
@@ -2851,6 +2862,7 @@ pub struct Interactivity {
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
+    pub(crate) tab_scope: bool,
     pub(crate) tab_stop: bool,
 
     pub(crate) a11y_action_listeners:
@@ -3272,6 +3284,7 @@ impl Interactivity {
                 }
 
                 let tab_group = self.tab_group.then_some(self.tab_index).flatten();
+                let tab_scope = self.tab_scope;
 
                 let paint_content = |window: &mut Window, cx: &mut App| {
                     // Register the container inside its tab group so `focus_next` enters
@@ -3342,8 +3355,11 @@ impl Interactivity {
                     }
                 };
 
-                let paint_tab_group = |window: &mut Window, cx: &mut App| {
-                    window.with_tab_group(tab_group, |window| paint_content(window, cx));
+                let paint_tab_group = |window: &mut Window, cx: &mut App| match tab_group {
+                    Some(index) if tab_scope => {
+                        window.with_tab_scope(index, |window| paint_content(window, cx))
+                    }
+                    _ => window.with_tab_group(tab_group, |window| paint_content(window, cx)),
                 };
 
                 let paint_content_mask = |window: &mut Window, cx: &mut App| {
@@ -6735,6 +6751,75 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+
+    /// A tab stop before a tab scope, the scope (a focusable container that isn't a
+    /// stop, holding two stops) and a stop after it.
+    struct TabScopeFocus {
+        before: FocusHandle,
+        container: FocusHandle,
+        inside: [FocusHandle; 2],
+        after: FocusHandle,
+    }
+
+    impl Render for TabScopeFocus {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(div().track_focus(&self.before))
+                .child(
+                    div()
+                        .track_focus(&self.container)
+                        .tab_scope()
+                        .child(div().track_focus(&self.inside[0]))
+                        .child(div().track_focus(&self.inside[1])),
+                )
+                .child(div().track_focus(&self.after))
+        }
+    }
+
+    #[gpui::test]
+    fn focus_next_and_prev_stay_in_a_tab_scope(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| TabScopeFocus {
+            before: cx.focus_handle().tab_stop(true),
+            container: cx.focus_handle(),
+            inside: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
+            after: cx.focus_handle().tab_stop(true),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let handles = view.read_with(cx, |view, _| {
+            (
+                view.before.clone(),
+                view.container.clone(),
+                view.inside.clone(),
+                view.after.clone(),
+            )
+        });
+        let (before, container, inside, after) = handles;
+        let step = |cx: &mut crate::VisualTestContext, from: &FocusHandle, forward: bool| {
+            cx.update(|window, cx| {
+                window.focus(from, cx);
+                if forward {
+                    window.focus_next(cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+                window.focused(cx).map(|handle| handle.id)
+            })
+        };
+
+        assert_eq!(step(cx, &inside[0], true), Some(inside[1].id));
+        assert_eq!(step(cx, &inside[1], true), Some(inside[0].id));
+        assert_eq!(step(cx, &inside[0], false), Some(inside[1].id));
+        assert_eq!(step(cx, &container, true), Some(inside[0].id));
+        assert_eq!(step(cx, &container, false), Some(inside[1].id));
+        // Outside it, the whole window's order, which goes into the scope (after
+        // `after`, as a group's stops come after its siblings at the same index)
+        assert_eq!(step(cx, &before, true), Some(after.id));
+        assert_eq!(step(cx, &after, true), Some(inside[0].id));
+        assert_eq!(step(cx, &before, false), Some(inside[1].id));
     }
 
     #[gpui::test]
