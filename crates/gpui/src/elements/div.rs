@@ -1016,6 +1016,16 @@ pub trait InteractiveElement: Sized {
         self.tab_group()
     }
 
+    /// Whether a mouse down on this element moves focus to it, true by default for
+    /// a focusable element. False leaves focus where it was, or wherever an
+    /// ancestor's own mouse down moves it, as if this element weren't focusable,
+    /// while it stays focusable from the keyboard ([`Self::tab_index`]): a button
+    /// that a click presses without taking focus from a text field.
+    fn focus_on_click(mut self, focus_on_click: bool) -> Self {
+        self.interactivity().no_focus_on_click = !focus_on_click;
+        self
+    }
+
     /// Set the keymap context for this element. This will be used to determine
     /// which action to dispatch from the keymap.
     fn key_context<C, E>(mut self, key_context: C) -> Self
@@ -2864,6 +2874,8 @@ pub struct Interactivity {
     pub(crate) tab_group: bool,
     pub(crate) tab_scope: bool,
     pub(crate) tab_stop: bool,
+    /// A mouse down on it leaves focus where it was ([`InteractiveElement::focus_on_click`])
+    pub(crate) no_focus_on_click: bool,
 
     pub(crate) a11y_action_listeners:
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
@@ -3524,7 +3536,11 @@ impl Interactivity {
         // If this element can be focused, register a mouse down listener
         // that will automatically transfer focus when hitting the element.
         // This behavior can be suppressed by using `cx.prevent_default()`.
-        if let Some(focus_handle) = self.tracked_focus_handle.clone() {
+        if let Some(focus_handle) = self
+            .tracked_focus_handle
+            .clone()
+            .filter(|_| !self.no_focus_on_click)
+        {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
@@ -6820,6 +6836,83 @@ mod tests {
         assert_eq!(step(cx, &before, true), Some(after.id));
         assert_eq!(step(cx, &after, true), Some(inside[0].id));
         assert_eq!(step(cx, &before, false), Some(inside[1].id));
+    }
+
+    /// A focusable container holding a button that's a tab stop but doesn't take
+    /// focus on click, and a text-field-like element elsewhere.
+    struct NoFocusOnClick {
+        container: FocusHandle,
+        field: FocusHandle,
+        clicks: Vec<bool>,
+    }
+
+    impl Render for NoFocusOnClick {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    div().track_focus(&self.container).child(
+                        div()
+                            .id("button")
+                            .size(px(100.))
+                            .tab_index(0)
+                            .focus_on_click(false)
+                            .on_click(cx.listener(|view, event: &ClickEvent, _, _| {
+                                view.clicks.push(event.is_keyboard());
+                            })),
+                    ),
+                )
+                .child(div().size(px(100.)).track_focus(&self.field))
+        }
+    }
+
+    #[gpui::test]
+    fn focus_on_click_false_leaves_focus_to_ancestors_and_keeps_keyboard_clicks(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| NoFocusOnClick {
+            container: cx.focus_handle(),
+            field: cx.focus_handle(),
+            clicks: Vec::new(),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (container, field) =
+            view.read_with(cx, |view, _| (view.container.clone(), view.field.clone()));
+
+        // A press on the button moves focus as if it weren't focusable
+        cx.update(|window, cx| window.focus(&field, cx));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Default::default());
+        cx.simulate_click(point(px(10.), px(10.)), Default::default());
+        cx.update(|window, cx| {
+            // Its focusable ancestor's own mouse down takes it
+            assert_eq!(
+                window.focused(cx).map(|handle| handle.id),
+                Some(container.id)
+            );
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.clicks, [false]));
+
+        // Reached from the keyboard, Space presses it
+        // Space presses what had focus when last painted
+        cx.update(|window, cx| {
+            window.focus(&container, cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|window, cx| {
+            let keystroke = Keystroke::parse("space").unwrap();
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.clicks, [false, true]));
     }
 
     #[gpui::test]
