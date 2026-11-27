@@ -5757,6 +5757,22 @@ impl Window {
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
     }
 
+    /// Puts `focus_handle` in the window's tab order, where this element is in it (inside
+    /// any tab group or [scope](crate::InteractiveElement::tab_scope) being painted), with
+    /// the tab index and tab stop it has now, as a div's tracked focus handle is. For an
+    /// element of another crate that keeps its own focus handle rather than tracking one
+    /// through its `Interactivity`, such as a text field.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) {
+        self.invalidator.debug_assert_paint();
+        // Its tab index and stop as last set through any of its handles
+        let current = FocusHandle::for_id(focus_handle.id, &focus_handle.handles);
+        self.next_frame
+            .tab_stops
+            .insert(current.as_ref().unwrap_or(focus_handle));
+    }
+
     /// Sets the view id for the current element, which will be used to manage view caching.
     ///
     /// This method should only be called as part of element prepaint. We plan on removing this

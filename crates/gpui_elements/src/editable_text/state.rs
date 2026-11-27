@@ -175,7 +175,9 @@ impl EditableTextState {
 
             caret_scroll_pending: false,
 
-            focus_handle: cx.focus_handle(),
+            // A field is in the window's tab order; its handle's `tab_stop`
+            // and `tab_index` change that
+            focus_handle: cx.focus_handle().tab_stop(true),
             blur_subscription: None,
             // TODO: what is the best way to give users access to configure this via element
             history: Some(EditableTextHistory::default()),
@@ -1210,6 +1212,11 @@ impl<'app> EditableTextActionHandler<Context<'app, Self>> for EditableTextState 
     }
 
     fn insert_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<'app, Self>) {
+        // Left to an ancestor, to move focus with
+        if !self.layout_data.inserts_tab {
+            cx.propagate();
+            return;
+        }
         if !self.layout_data.accepts_input {
             return;
         }

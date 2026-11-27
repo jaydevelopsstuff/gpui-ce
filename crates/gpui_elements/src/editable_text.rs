@@ -6,7 +6,9 @@
 //! - navigating via keyboard & mouse (by character, word, line, and document)
 //! - highlight selection via keyboard & mouse (holding shift, double/triple click mouse, mouse drag)
 //! - typing using an InputMethodEditor (IME) for writing Chinese, Japanese, and Korean utf-16
-//! - inserting newlines (`\n`) and tabs (`\t`)
+//! - inserting newlines (`\n`) and, in a multiline field unless configured otherwise, tabs (`\t`)
+//! - a place in the window's tab order ([`gpui::Window::focus_next`]), Tab in a single-line field
+//!   left to an ancestor to move focus with
 //! - cut/copy/paste
 //! - caret / text cursor that can blink
 //! - simple undo/redo within a single field
@@ -157,7 +159,6 @@
 //! - text sanitation & validation (see no-op implementation of [`EditableTextState::validate_incoming_text`])
 //! - nav & select via PageUp/PageDown
 //! - screen reader support via a11y
-//! - disabling `insert_tab` if favor of tab being used to change focus between elements (i.e. escaping the field)
 //!
 
 pub mod actions;

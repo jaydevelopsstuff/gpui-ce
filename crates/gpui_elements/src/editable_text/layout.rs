@@ -19,6 +19,8 @@ pub(super) struct EditableTextLayoutResult {
     pub supports_multiline: bool,
     /// Whether the element is currently accepting inputs
     pub accepts_input: bool,
+    /// Whether Tab types a tab character
+    pub inserts_tab: bool,
     /// The last seen scroll position and size of the element
     pub scroll_bounds: Bounds<Pixels>,
     pub state: EditableTextLayoutState,

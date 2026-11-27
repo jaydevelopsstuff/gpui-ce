@@ -33,6 +33,7 @@ pub fn editable_text(id: impl Into<ElementId>) -> EditableTextElement {
         caret_width: px(2.),
         caret_height: relative(1.).into(),
         masked: false,
+        inserts_tab: None,
     };
     this.interactivity.element_id = Some(id.into());
 
@@ -94,6 +95,12 @@ pub struct EditableTextElement {
     /// Whether the state was masked when last laid out, so that assistive
     /// technology is told it's a password field.
     masked: bool,
+    /// Whether Tab types a tab character. By default a multiline field's does
+    /// and a single-line field's doesn't, as in AppKit's text views and fields;
+    /// where it doesn't, the [`Tab`](super::actions::Tab) action propagates, for
+    /// an ancestor to move focus with ([`gpui::Window::focus_next`]).
+    #[setters(generate, strip_option)]
+    inserts_tab: Option<bool>,
 }
 
 /// EditableText styling that goes beyond what Style/StyleRefinement supports
@@ -211,6 +218,7 @@ struct PrelayoutState {
     placeholder_color: Hsla,
     supports_multiline: bool,
     accepts_input: bool,
+    inserts_tab: bool,
 }
 
 #[doc(hidden)]
@@ -346,6 +354,7 @@ impl Element for EditableTextElement {
                 placeholder_color: self.colors.placeholder,
                 supports_multiline: self.supports_multiline,
                 accepts_input: self.accepts_input,
+                inserts_tab: self.inserts_tab.unwrap_or(self.supports_multiline),
             };
             (
                 prelayout,
@@ -533,6 +542,9 @@ impl Element for EditableTextElement {
             if style.display == Display::None {
                 return;
             }
+
+            // In the tab order, where it's painted, with its state's handle
+            window.insert_tab_stop(&prepaint.focus_handle);
 
             // Register event listeners to the window for the next frame
             if accepts_input {
@@ -799,6 +811,7 @@ impl PrelayoutState {
                 let layout_data = EditableTextLayoutResult {
                     supports_multiline: self.supports_multiline,
                     accepts_input: self.accepts_input,
+                    inserts_tab: self.inserts_tab,
                     // updated during prepaint
                     scroll_bounds: Bounds::default(),
                     state: EditableTextLayoutState {
@@ -2184,5 +2197,188 @@ mod tests {
             input.caret_height.to_pixels(px(20.).into(), px(16.)),
             px(10.)
         );
+    }
+
+    /// Two single-line fields and a multiline one in a tab scope whose container
+    /// moves focus on the Tab a single-line field leaves to it.
+    struct TabOrderView {
+        fields: [Entity<EditableTextState>; 3],
+        tabs_left_to_container: usize,
+    }
+
+    impl Render for TabOrderView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .tab_scope()
+                .on_action(cx.listener(
+                    |view, _: &crate::editable_text::actions::Tab, window, cx| {
+                        view.tabs_left_to_container += 1;
+                        window.focus_next(cx);
+                    },
+                ))
+                .child(
+                    text_input("first")
+                        .state(self.fields[0].downgrade())
+                        .w(px(200.))
+                        .h(px(24.)),
+                )
+                .child(
+                    text_input("second")
+                        .state(self.fields[1].downgrade())
+                        .w(px(200.))
+                        .h(px(24.)),
+                )
+                .child(
+                    text_area("notes")
+                        .state(self.fields[2].downgrade())
+                        .w(px(200.))
+                        .h(px(60.)),
+                )
+        }
+    }
+
+    #[test]
+    fn tab_moves_focus_out_of_a_single_line_field_and_types_in_a_multiline_one() {
+        let mut cx = HeadlessAppContext::new(Arc::new(TestTextSystem));
+        cx.update(|cx| {
+            cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+        });
+        let window = cx
+            .open_window(size(px(420.0), px(260.0)), |_window, cx| {
+                let fields = ["one", "two", "three"]
+                    .map(|text| cx.new(|cx| EditableTextState::new(StringStorage::from(text), cx)));
+                cx.new(|_| TabOrderView {
+                    fields,
+                    tabs_left_to_container: 0,
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let fields = window
+            .update(&mut cx, |view, window, cx| {
+                window.activate();
+                let focus = view.fields[0].read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                view.fields.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let press_tab = |cx: &mut HeadlessAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("tab").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let focused = |cx: &mut HeadlessAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                fields
+                    .iter()
+                    .position(|field| field.read(cx).focus_handle(cx).is_focused(window))
+            })
+            .unwrap()
+        };
+
+        // Each single-line field leaves Tab to the container, which moves focus on
+        press_tab(&mut cx);
+        assert_eq!(focused(&mut cx), Some(1));
+        press_tab(&mut cx);
+        assert_eq!(focused(&mut cx), Some(2));
+        // The multiline field types it
+        cx.update(|cx| fields[2].update(cx, |field, cx| field.move_to(5, cx)));
+        press_tab(&mut cx);
+        assert_eq!(focused(&mut cx), Some(2));
+
+        cx.update(|cx| {
+            assert_eq!(fields[0].read(cx).as_str(), "one");
+            assert_eq!(fields[1].read(cx).as_str(), "two");
+            assert_eq!(fields[2].read(cx).as_str(), "three\t");
+        });
+        let left = cx.update(|cx| {
+            window
+                .read_with(cx, |view, _| view.tabs_left_to_container)
+                .unwrap()
+        });
+        assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn a_fields_tab_typing_can_be_configured_either_way() {
+        let mut cx = HeadlessAppContext::new(Arc::new(TestTextSystem));
+        cx.update(|cx| {
+            cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+        });
+        struct Configured {
+            fields: [Entity<EditableTextState>; 2],
+        }
+        impl Render for Configured {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .child(
+                        text_input("types")
+                            .inserts_tab(true)
+                            .state(self.fields[0].downgrade())
+                            .w(px(200.))
+                            .h(px(24.)),
+                    )
+                    .child(
+                        text_area("doesnt")
+                            .inserts_tab(false)
+                            .state(self.fields[1].downgrade())
+                            .w(px(200.))
+                            .h(px(60.)),
+                    )
+            }
+        }
+        let window = cx
+            .open_window(size(px(420.0), px(260.0)), |_window, cx| {
+                let fields = ["a", "b"]
+                    .map(|text| cx.new(|cx| EditableTextState::new(StringStorage::from(text), cx)));
+                cx.new(|_| Configured { fields })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let fields = window
+            .update(&mut cx, |view, window, _| {
+                window.activate();
+                view.fields.clone()
+            })
+            .unwrap();
+        for field in &fields {
+            cx.update_window(window.into(), |_, window, cx| {
+                let focus = field.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                field.update(cx, |field, cx| field.move_to(1, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("tab").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert_eq!(fields[0].read(cx).as_str(), "a\t");
+            assert_eq!(fields[1].read(cx).as_str(), "b");
+        });
     }
 }
