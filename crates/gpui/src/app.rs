@@ -5,7 +5,7 @@ use crate::{
     FocusMap, ForegroundExecutor, Global, HapticFeedbackStyle, KeyBinding, KeyContext, Keymap,
     Keystroke, LayoutId, Menu, MenuItem, OwnedMenu, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    PromptBuilder, PromptButton, PromptHandle, PromptLevel, QuitReply, Render, RenderImage,
     RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
     Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
     TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
@@ -1228,6 +1228,32 @@ impl App {
     /// that happen when the last window closes.
     pub fn quit(&self) {
         self.platform.quit();
+    }
+
+    /// Decides whether a request to quit goes ahead: [`App::quit`]'s, and on
+    /// macOS one from outside the app (the Dock's Quit, logging out, shutting
+    /// down, an Apple event), which otherwise quits at once. The callback can
+    /// answer [`QuitReply::Later`] to ask the user first, then call
+    /// [`App::reply_to_quit`] with the answer. Without a callback, or while
+    /// the app is busy and can't be asked, a quit goes ahead.
+    pub fn on_should_quit(&self, mut callback: impl FnMut(&mut App) -> QuitReply + 'static) {
+        let this = self.this.clone();
+        self.platform.on_should_quit(Box::new(move || {
+            let Some(app) = this.upgrade() else {
+                return QuitReply::Now;
+            };
+            match app.try_borrow_mut() {
+                Ok(mut cx) => callback(&mut cx),
+                Err(_) => QuitReply::Now,
+            }
+        }));
+    }
+
+    /// Answers a request to quit that [`App::on_should_quit`]'s callback
+    /// deferred with [`QuitReply::Later`]: true quits, false keeps the app
+    /// running.
+    pub fn reply_to_quit(&self, quit: bool) {
+        self.platform.reply_to_quit(quit);
     }
 
     /// Returns the policy that decides when GPUI hides the cursor while typing.

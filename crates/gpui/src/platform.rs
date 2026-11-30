@@ -135,6 +135,18 @@ pub fn guess_compositor() -> &'static str {
     }
 }
 
+/// How the app answers a request to quit ([`App::on_should_quit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitReply {
+    /// Quit now.
+    Now,
+    /// Don't quit. On macOS a logout or shutdown that asked is canceled too.
+    Cancel,
+    /// Decide later, with [`App::reply_to_quit`]. On macOS a logout or
+    /// shutdown that asked waits for the answer.
+    Later,
+}
+
 /// The activation policy for a macOS application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacActivationPolicy {
@@ -230,6 +242,14 @@ pub trait Platform: 'static {
     fn open_with_system(&self, path: &Path);
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
+    /// Asks `callback` whether a request to quit goes ahead, on platforms
+    /// where something outside the app can ask (on macOS: the Dock, logging
+    /// out, shutting down, an Apple event) as well as [`App::quit`].
+    /// Elsewhere it's never called.
+    fn on_should_quit(&self, _callback: Box<dyn FnMut() -> QuitReply>) {}
+    /// Answers a request to quit that the should-quit callback deferred with
+    /// [`QuitReply::Later`].
+    fn reply_to_quit(&self, _quit: bool) {}
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     fn on_system_wake(&self, callback: Box<dyn FnMut()>);
 

@@ -19,8 +19,8 @@ use gpui::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor,
     KeyContext, Keymap, MacActivationPolicy, Menu, MenuIcon, MenuItem, OsMenu, OwnedMenu,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, Result, SharedString, SystemMenuType, Task, ThermalState,
-    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    PlatformTextSystem, PlatformWindow, QuitReply, Result, SharedString, SystemMenuType, Task,
+    ThermalState, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
@@ -31,9 +31,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSControlStateValueOn, NSCursor, NSDocumentController, NSEventModifierFlags, NSImage, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSResponder, NSSavePanel,
-    NSScroller, NSWorkspace,
+    NSApplicationTerminateReply, NSControlStateValueOn, NSCursor, NSDocumentController,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK,
+    NSOpenPanel, NSResponder, NSSavePanel, NSScroller, NSWorkspace,
 };
 #[cfg(feature = "screen-capture")]
 use objc2_foundation::NSOperatingSystemVersion;
@@ -113,6 +113,10 @@ define_class!(
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _: &NSApplication, has_open_windows: bool) -> bool {
             should_handle_reopen(self, has_open_windows)
+        }
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            should_terminate(self)
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _: &NSNotification) {
@@ -206,6 +210,7 @@ pub(crate) struct MacPlatformState {
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_wake_observer_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
+    should_quit: Option<Box<dyn FnMut() -> QuitReply>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     retitle_menu_command: Option<Box<dyn FnMut(&dyn Action) -> Option<SharedString>>>,
@@ -245,6 +250,7 @@ impl MacPlatform {
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
+            should_quit: None,
             menu_command: None,
             validate_menu_command: None,
             retitle_menu_command: None,
@@ -1016,6 +1022,17 @@ impl Platform for MacPlatform {
         self.0.lock().quit = Some(callback);
     }
 
+    fn on_should_quit(&self, callback: Box<dyn FnMut() -> QuitReply>) {
+        self.0.lock().should_quit = Some(callback);
+    }
+
+    fn reply_to_quit(&self, quit: bool) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(quit);
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().reopen = Some(callback);
     }
@@ -1419,6 +1436,22 @@ fn should_handle_reopen(this: &GPUIApplicationDelegate, has_open_windows: bool) 
         }
     }
     true
+}
+
+fn should_terminate(this: &GPUIApplicationDelegate) -> NSApplicationTerminateReply {
+    let platform = get_mac_platform(this);
+    let mut lock = platform.0.lock();
+    let Some(mut callback) = lock.should_quit.take() else {
+        return NSApplicationTerminateReply::TerminateNow;
+    };
+    drop(lock);
+    let reply = callback();
+    platform.0.lock().should_quit.get_or_insert(callback);
+    match reply {
+        QuitReply::Now => NSApplicationTerminateReply::TerminateNow,
+        QuitReply::Cancel => NSApplicationTerminateReply::TerminateCancel,
+        QuitReply::Later => NSApplicationTerminateReply::TerminateLater,
+    }
 }
 
 fn will_terminate(this: &GPUIApplicationDelegate) {
