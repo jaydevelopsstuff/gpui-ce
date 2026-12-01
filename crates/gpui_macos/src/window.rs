@@ -892,6 +892,13 @@ struct MacWindowState {
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
+    // The `MacWindow` has dropped, so gpui's window is gone while the native one
+    // lingers until its deferred close. Its frame, input and activation
+    // callbacks are gone with it and aren't put back, and no frame source starts
+    // again: AppKit can still ask its layer to display or send its view events,
+    // and a task spawned earlier can still report its activation, which would
+    // otherwise reach a window gpui no longer has.
+    released: bool,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<ObjcId>,
@@ -1025,6 +1032,9 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        if self.released {
+            return;
+        }
         unsafe {
             if !in_background()
                 && !self
@@ -1044,6 +1054,33 @@ impl MacWindowState {
             .get_or_insert_with(|| WindowFrameSource::new(data, step))
             .start(display_id)
             .log_err();
+    }
+
+    /// Puts back the frame callback taken out to run, unless the window was
+    /// released while it ran.
+    fn restore_request_frame_callback(&mut self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        if !self.released {
+            self.request_frame_callback = Some(callback);
+        }
+    }
+
+    /// Puts back the input callback taken out to run, unless the window was
+    /// released while it ran.
+    fn restore_event_callback(
+        &mut self,
+        callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
+    ) {
+        if !self.released {
+            self.event_callback = callback;
+        }
+    }
+
+    /// Puts back the activation callback taken out to run, unless the window
+    /// was released while it ran.
+    fn restore_activate_callback(&mut self, callback: Box<dyn FnMut(bool)>) {
+        if !self.released {
+            self.activate_callback = Some(callback);
+        }
     }
 
     fn stop_display_link(&mut self) {
@@ -1336,6 +1373,7 @@ impl MacWindow {
                 toggle_tab_bar_callback: None,
                 activated_least_once: false,
                 closed: Arc::new(AtomicBool::new(false)),
+                released: false,
                 accesskit_adapter: None,
                 sheet_parent: None,
             }));
@@ -1584,6 +1622,10 @@ impl Drop for MacWindow {
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
+        this.released = true;
+        this.request_frame_callback.take();
+        this.event_callback.take();
+        this.activate_callback.take();
         this.frame_source.take();
         unsafe {
             this.native_window.setDelegate_(NIL);
@@ -2921,7 +2963,10 @@ unsafe extern "C" fn handle_key_event(
         } else {
             Bool::new(false)
         };
-        window_state.as_ref().lock().event_callback = callback;
+        window_state
+            .as_ref()
+            .lock()
+            .restore_event_callback(callback);
         handled
     };
 
@@ -3199,7 +3244,7 @@ unsafe extern "C" fn handle_view_event(this: &Objc2Object, _: Sel, native_event:
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
             callback(event);
-            window_state.lock().event_callback = Some(callback);
+            window_state.lock().restore_event_callback(Some(callback));
         }
     }
 }
@@ -3390,7 +3435,7 @@ unsafe extern "C" fn window_did_change_key_status(this: &Objc2Object, selector: 
                 callback(request);
 
                 let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
+                lock.restore_request_frame_callback(callback);
                 lock.renderer.set_presents_with_transaction(false);
                 lock.start_display_link();
             }
@@ -3409,7 +3454,7 @@ unsafe extern "C" fn window_did_change_key_status(this: &Objc2Object, selector: 
             if let Some(mut callback) = lock.activate_callback.take() {
                 drop(lock);
                 callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
+                window_state.lock().restore_activate_callback(callback);
             };
         })
         .detach();
@@ -3519,7 +3564,7 @@ unsafe extern "C" fn display_layer(this: &Objc2Object, _: Sel, _: ObjcId) {
         callback(request);
 
         let mut lock = window_state.lock();
-        lock.request_frame_callback = Some(callback);
+        lock.restore_request_frame_callback(callback);
         lock.renderer.set_presents_with_transaction(false);
         lock.start_display_link();
     }
@@ -3535,7 +3580,7 @@ extern "C" fn step(view: *mut c_void) {
             let request = lock.next_frame_request();
             drop(lock);
             callback(request);
-            window_state.lock().request_frame_callback = Some(callback);
+            window_state.lock().restore_request_frame_callback(callback);
         }
     }
 }
@@ -3759,7 +3804,7 @@ unsafe extern "C" fn do_command_by_selector(this: &Objc2Object, _: Sel, selector
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }
 
-    state.as_ref().lock().event_callback = event_callback;
+    state.as_ref().lock().restore_event_callback(event_callback);
 }
 
 unsafe extern "C" fn view_did_change_effective_appearance(this: &Objc2Object, _: Sel) {
@@ -4021,7 +4066,7 @@ async fn synthetic_drag(
                 if let Some(mut callback) = lock.event_callback.take() {
                     drop(lock);
                     callback(PlatformInput::MouseMove(event.clone()));
-                    window_state.lock().event_callback = Some(callback);
+                    window_state.lock().restore_event_callback(Some(callback));
                 }
             } else {
                 break;
@@ -4048,7 +4093,7 @@ fn send_file_drop_event(
         drop(lock);
         let result = callback(PlatformInput::FileDrop(file_drop_event));
         let mut lock = window_state.lock();
-        lock.event_callback = Some(callback);
+        lock.restore_event_callback(Some(callback));
         if let Some(external_files_dragged) = external_files_dragged {
             lock.external_files_dragged = external_files_dragged;
         }

@@ -70,7 +70,8 @@ pub(super) fn make_key(native_window: ObjcId) {
 }
 
 /// As `native_window` closes: the frontmost other open window takes over
-/// if it was the simulated key window.
+/// if it was the simulated key window (not one gpui has already released,
+/// whose own close is still to come).
 pub(super) fn closing(native_window: ObjcId) {
     if !is_key(native_window) {
         return;
@@ -88,12 +89,12 @@ pub(super) fn closing(native_window: ObjcId) {
                 }
                 let is_gpui_window: Bool = msg_send![window, isKindOfClass: &*WINDOW_CLASS];
                 let visible: Bool = msg_send![window, isVisible];
-                is_gpui_window.as_bool()
-                    && visible.as_bool()
-                    && !get_window_state(&*window)
-                        .lock()
-                        .closed
-                        .load(Ordering::Acquire)
+                if !is_gpui_window.as_bool() || !visible.as_bool() {
+                    return false;
+                }
+                let window_state = get_window_state(&*window);
+                let state = window_state.lock();
+                !state.closed.load(Ordering::Acquire) && !state.released
             })
     };
     if let Some(next) = next {
@@ -129,7 +130,7 @@ unsafe fn key_status_changed(native_window: ObjcId, is_active: bool) {
             if let Some(mut callback) = lock.activate_callback.take() {
                 drop(lock);
                 callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
+                window_state.lock().restore_activate_callback(callback);
             }
         })
         .detach();
