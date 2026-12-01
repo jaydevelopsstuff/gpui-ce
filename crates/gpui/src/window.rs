@@ -2723,6 +2723,13 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
+    /// Whether the window will draw another frame by itself: something
+    /// changed since its last frame, or a callback waits for the next one
+    /// (an animation's). False once what it shows has come to rest.
+    pub fn frame_pending(&self) -> bool {
+        self.invalidator.is_dirty() || !self.next_frame_callbacks.borrow().is_empty()
+    }
+
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
     /// Tests have no platform frame loop, so this simulates the delivery of the
