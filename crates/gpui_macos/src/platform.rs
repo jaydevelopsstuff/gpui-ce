@@ -662,6 +662,11 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        // Background windows (`window::background`) leave the user's app in front
+        #[cfg(feature = "background-windows")]
+        if crate::window::background::enabled() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
             if ignoring_other_apps {

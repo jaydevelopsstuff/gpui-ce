@@ -84,6 +84,23 @@ unsafe fn window_state_ivar(object: &Objc2Object) -> &objc2::runtime::Ivar {
 type ObjcId = *mut Objc2Object;
 const NIL: ObjcId = ptr::null_mut();
 
+#[cfg(feature = "background-windows")]
+#[path = "window_background.rs"]
+pub(crate) mod background;
+
+/// Whether windows open and stay in the background (`background`).
+#[inline]
+fn in_background() -> bool {
+    #[cfg(feature = "background-windows")]
+    {
+        background::enabled()
+    }
+    #[cfg(not(feature = "background-windows"))]
+    {
+        false
+    }
+}
+
 fn ns_string(value: &str) -> Retained<NSString> {
     NSString::from_str(value)
 }
@@ -1009,10 +1026,11 @@ impl MacWindowState {
     fn start_display_link(&mut self) {
         self.stop_display_link();
         unsafe {
-            if !self
-                .native_window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible)
+            if !in_background()
+                && !self
+                    .native_window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible)
             {
                 return;
             }
@@ -1462,7 +1480,15 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
+            if in_background() {
+                #[cfg(feature = "background-windows")]
+                background::opened(
+                    native_window,
+                    matches!(kind, WindowKind::Normal | WindowKind::Floating),
+                    focus,
+                    show,
+                );
+            } else if focus && show {
                 native_window.makeKeyAndOrderFront_(NIL);
             } else if show {
                 native_window.orderFront_(NIL);
@@ -1486,6 +1512,11 @@ impl MacWindow {
     }
 
     pub fn active_window() -> Option<AnyWindowHandle> {
+        #[cfg(feature = "background-windows")]
+        if in_background() {
+            return background::key_window()
+                .map(|window| unsafe { get_window_state(&*window).lock().handle });
+        }
         unsafe {
             let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
             let main_window: ObjcId = msg_send![app, mainWindow];
@@ -1846,6 +1877,12 @@ impl PlatformWindow for MacWindow {
             .spawn(async move {
                 if !closed.load(Ordering::Acquire) {
                     unsafe {
+                        #[cfg(feature = "background-windows")]
+                        if in_background() {
+                            let _: () = msg_send![window, orderFront: NIL];
+                            background::make_key(window);
+                            return;
+                        }
                         let _: () = msg_send![window, makeKeyAndOrderFront: NIL];
                     }
                 }
@@ -1871,6 +1908,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_active(&self) -> bool {
+        #[cfg(feature = "background-windows")]
+        if in_background() {
+            return background::is_key(self.0.lock().native_window);
+        }
         unsafe { self.0.lock().native_window.isKeyWindow() == Bool::new(true) }
     }
 
@@ -3167,10 +3208,11 @@ unsafe extern "C" fn window_did_change_occlusion_state(this: &Objc2Object, _: Se
     let window_state = unsafe { get_window_state(this) };
     let lock = &mut *window_state.lock();
     unsafe {
-        if lock
-            .native_window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
+        if in_background()
+            || lock
+                .native_window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
         {
             lock.move_traffic_light();
             lock.start_display_link();
@@ -3287,6 +3329,10 @@ unsafe extern "C" fn window_did_change_screen(this: &Objc2Object, _: Sel, _: Obj
 }
 
 unsafe extern "C" fn window_did_change_key_status(this: &Objc2Object, selector: Sel, _: ObjcId) {
+    // The simulated key window stands in for AppKit's
+    if in_background() {
+        return;
+    }
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.lock();
     let is_active = unsafe { lock.native_window.isKeyWindow() == Bool::new(true) };
@@ -3383,6 +3429,10 @@ unsafe extern "C" fn window_should_close(this: &Objc2Object, _: Sel, _: ObjcId) 
 }
 
 unsafe extern "C" fn close_window(this: &Objc2Object, _: Sel) {
+    #[cfg(feature = "background-windows")]
+    if in_background() {
+        background::closing(this as *const Objc2Object as ObjcId);
+    }
     unsafe {
         let (close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);

@@ -20,6 +20,7 @@ bench-support = [
   "gpui_macos/bench-support",
 ]
 font-kit = ["gpui_macos/font-kit"]
+background-windows = ["gpui_macos/background-windows"]
 test-support = [
   "gpui/test-support",
   "gpui_apple/test-support",

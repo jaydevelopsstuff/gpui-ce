@@ -38,3 +38,5 @@ pub(crate) use text_system::*;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;
+#[cfg(feature = "background-windows")]
+pub use window::background::set_background_windows;

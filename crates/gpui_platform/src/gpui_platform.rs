@@ -3,6 +3,12 @@
 
 pub use gpui::Platform;
 
+/// Windows that open and stay behind other apps' without activating the
+/// app, one of them reported key, for UI tests run on a Mac in use. Call
+/// before any window opens.
+#[cfg(all(target_os = "macos", feature = "background-windows"))]
+pub use gpui_macos::set_background_windows;
+
 use std::rc::Rc;
 
 /// Returns a background executor for the current platform.

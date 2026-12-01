@@ -20,6 +20,10 @@ test-support = [
   "gpui_wgpu?/test-support",
 ]
 font-kit = []
+# Windows that open and stay behind other apps' without activating the app,
+# one of them reported key: for UI tests run on a Mac in use
+# (`set_background_windows`)
+background-windows = []
 screen-capture = ["gpui/screen-capture", "dep:core-video"]
 # Draw windows with the WGPU renderer instead of Metal, so applications can
 # share its device and composite their own WGPU textures (with gpui's
