@@ -247,9 +247,21 @@ impl EditableTextState {
         self.selection_movement.result
     }
 
+    /// Selects `selection`, held within the text: whatever sets it (a history entry, the
+    /// platform's text input), a selection past the end or inside a character would make
+    /// every read of the selected text panic.
     fn set_selection(&mut self, selection: impl Into<CaretSelection>) {
+        let mut selection = selection.into();
+        let text = self.storage.content_utf8();
+        for position in [&mut selection.anchor, &mut selection.caret] {
+            let mut index = position.index.min(text.len());
+            while !text.is_char_boundary(index) {
+                index -= 1;
+            }
+            position.index = index;
+        }
         self.selection_movement = CaretSelectionMovement {
-            result: selection.into(),
+            result: selection,
             vertical_navigation_x: None,
         };
     }
@@ -982,6 +994,8 @@ impl EditableTextState {
             return;
         };
 
+        // What redoing (or undoing again) restores along with the text being replaced
+        let current_selection = self.selection_movement.result;
         let range = entry.char_range(self.storage.content_utf8().len());
         // Snapshot the sub-slice that is being replaced
         let removed_text = self.storage.content_utf8()[range.clone()].to_string();
@@ -994,7 +1008,7 @@ impl EditableTextState {
         self.history
             .as_mut()
             .expect("history was available when the entry was taken")
-            .push(dst, entry.as_inverted(removed_text));
+            .push(dst, entry.as_inverted(removed_text, current_selection));
         self.set_selection(selection);
 
         self.scroll_to_caret();

@@ -39,7 +39,8 @@ pub struct HistoryEntry {
     pub old_text: String,
     /// The length of the new text that replaced old_text (to know how much to remove on undo).
     pub new_text_len: usize,
-    /// The selection range before the edit.
+    /// The selection that goes with `old_text`: as it was before the edit, for undo; as it
+    /// was before the undo, for redo.
     pub selected_range: CaretSelection,
     /// Timestamp for grouping consecutive edits.
     pub timestamp: Instant,
@@ -146,12 +147,14 @@ impl HistoryEntry {
         undo_start..undo_end
     }
 
-    pub fn as_inverted(self, prev_text_at_range: String) -> Self {
+    /// The entry that reverses this one once it's applied: `prev_text_at_range` and
+    /// `selection` are the text it replaced and the selection that went with that text.
+    pub fn as_inverted(self, prev_text_at_range: String, selection: CaretSelection) -> Self {
         HistoryEntry {
             range: self.range.start..self.range.start + self.old_text.len(),
             old_text: prev_text_at_range,
             new_text_len: self.old_text.len(),
-            selected_range: self.selected_range,
+            selected_range: selection,
             timestamp: self.timestamp,
         }
     }
