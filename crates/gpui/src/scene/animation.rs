@@ -72,7 +72,9 @@ impl Scene {
     pub(crate) fn advance_animations(&mut self, now: Instant, reduce_motion: bool) -> bool {
         let mut pending = false;
         for binding in &mut self.animations {
-            if !binding.active {
+            // Invisible paths have no rasterization batch to resize and
+            // invisible loops must not request another presentation.
+            if !binding.active || self.render_plan.is_hidden(binding.order) {
                 continue;
             }
             let animation = &binding.animation;

@@ -67,6 +67,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(feature = "wgpu"))]
+mod scratch;
+
 const WINDOW_STATE_IVAR: &str = "windowState";
 
 unsafe fn set_window_state_ivar(object: ObjcId, state: *mut c_void) {
@@ -855,6 +858,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
     renderer: renderer::Renderer,
+    #[cfg(not(feature = "wgpu"))]
+    cleanup: Option<scratch::Cleanup>,
     /// The view's backing layer, holding the Metal layer and the native backdrops under it
     backdrops: Backdrops,
     /// Forces an uncached scene after GPU recovery or a transient presentation failure.
@@ -1352,6 +1357,8 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                #[cfg(not(feature = "wgpu"))]
+                cleanup: None,
                 backdrops: Backdrops::new(renderer.layer_ptr().cast()),
                 renderer,
                 force_render_pending: false,
@@ -1662,6 +1669,12 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        // The adapter retains the content view, whose GPUI subview owns
+        // this state through its ivar. Break that cycle on definitive
+        // teardown. Unsubclassing the view must happen outside the lock.
+        let adapter = this.accesskit_adapter.take();
+        #[cfg(not(feature = "wgpu"))]
+        this.cleanup.take();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -1680,6 +1693,7 @@ impl Drop for MacWindow {
                     if let Some(parent) = sheet_parent {
                         let _: () = msg_send![parent, endSheet: window];
                     }
+                    drop(adapter);
                     window.close();
                     window.autorelease();
                 }
@@ -2309,8 +2323,7 @@ impl PlatformWindow for MacWindow {
         let mut this = self.0.lock();
         let scale_factor = this.scale_factor();
         let placements: Vec<Placement> = scene
-            .backdrop_filters
-            .iter()
+            .visible_backdrop_filters()
             .filter_map(|filter| Placement::of(filter, scale_factor))
             .collect();
         // Backdrops that move with this frame move in the transaction that presents it
@@ -2333,7 +2346,10 @@ impl PlatformWindow for MacWindow {
             self.schedule_frame();
         }
         #[cfg(not(feature = "wgpu"))]
-        this.renderer.draw(scene);
+        {
+            this.renderer.draw(scene);
+            scratch::Cleanup::sync(&self.0, &mut this, self.1);
+        }
         if moved {
             unsafe {
                 let () = msg_send![class!(CATransaction), commit];

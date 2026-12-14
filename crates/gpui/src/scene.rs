@@ -342,6 +342,14 @@ impl Scene {
         self.render_plan().commands()
     }
 
+    /// Backdrops that platform compositors should mirror underneath this scene.
+    pub fn visible_backdrop_filters(&self) -> impl Iterator<Item = &BackdropFilter> {
+        let plan = self.render_plan();
+        self.backdrop_filters
+            .iter()
+            .filter(|filter| !plan.is_hidden(filter.order))
+    }
+
     /// Returns the compiled render plan for this finished scene.
     pub fn render_plan(&self) -> &ScenePlan {
         debug_assert!(

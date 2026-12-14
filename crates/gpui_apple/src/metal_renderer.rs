@@ -1,3 +1,5 @@
+mod scratch;
+
 use crate::metal_atlas::MetalAtlas;
 use anyhow::Result;
 use block::ConcreteBlock;
@@ -279,6 +281,7 @@ pub struct MetalRenderer {
     /// Full-resolution offscreen targets a content-filter (`filter`) group renders into before
     /// being filtered and composited back. Targets are pooled by active nesting depth.
     group_textures: Vec<metal::Texture>,
+    scratch: scratch::Scratch,
     intermediate_texture_size: Option<Size<DevicePixels>>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
@@ -568,6 +571,7 @@ impl MetalRenderer {
             blur_ping_texture: None,
             blur_pong_texture: None,
             group_textures: Vec::new(),
+            scratch: scratch::Scratch::default(),
             intermediate_texture_size: None,
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -608,6 +612,11 @@ impl MetalRenderer {
         if self.intermediate_texture_size == Some(size) {
             return;
         }
+        self.clear_intermediates();
+        self.intermediate_texture_size = (size.width.0 > 0 && size.height.0 > 0).then_some(size);
+    }
+
+    fn clear_intermediates(&mut self) {
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;
         self.scene_color_texture = None;
@@ -615,7 +624,7 @@ impl MetalRenderer {
         self.blur_ping_texture = None;
         self.blur_pong_texture = None;
         self.group_textures.clear();
-        self.intermediate_texture_size = (size.width.0 > 0 && size.height.0 > 0).then_some(size);
+        self.scratch = scratch::Scratch::default();
     }
 
     fn prepare_intermediate_textures(&mut self, scene: &Scene, size: Size<DevicePixels>) {
@@ -668,7 +677,9 @@ impl MetalRenderer {
             }
         }
 
-        if requirements.uses_offscreen_target {
+        // Only backdrop filters can sample the root. Group opacity and
+        // content filters can composite directly into a framebuffer-only drawable.
+        if requirements.backdrop_filter_count > 0 {
             self.scene_color_texture
                 .get_or_insert_with(|| make_color_texture(full_w, full_h));
         }
@@ -682,7 +693,7 @@ impl MetalRenderer {
                 .get_or_insert_with(|| make_color_texture(blur_width, blur_height));
         }
 
-        if requirements.backdrop_filter_count > 0 && requirements.isolated_target_count > 0 {
+        if requirements.uses_backdrop_snapshot {
             self.backdrop_snapshot_texture
                 .get_or_insert_with(|| make_color_texture(full_w, full_h));
         }
@@ -690,6 +701,8 @@ impl MetalRenderer {
         while self.group_textures.len() < requirements.isolated_target_count {
             self.group_textures.push(make_color_texture(full_w, full_h));
         }
+
+        self.scratch.update(requirements);
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -699,8 +712,9 @@ impl MetalRenderer {
         }
     }
 
-    pub fn destroy(&self) {
-        // nothing to do
+    pub fn destroy(&mut self) {
+        // AppKit can retain a closed window until the next activation.
+        self.clear_intermediates();
     }
 
     pub fn draw(&mut self, scene: &Scene) {
@@ -957,7 +971,8 @@ impl MetalRenderer {
 
         // Filters and opacity groups sample offscreen textures. Owned clones keep those
         // targets independent of mutable renderer calls such as surface painting.
-        let use_offscreen = scene.requires_offscreen_rendering();
+        let requirements = scene.render_plan().requirements();
+        let use_offscreen = requirements.backdrop_filter_count > 0;
         let scene_color_owned = self.scene_color_texture.clone();
         let blur_ping_owned = self.blur_ping_texture.clone();
         let blur_pong_owned = self.blur_pong_texture.clone();
@@ -965,6 +980,7 @@ impl MetalRenderer {
         let group_owned = self
             .group_textures
             .iter()
+            .take(requirements.isolated_target_count)
             .cloned()
             .collect::<SmallVec<[metal::Texture; MAX_FILTER_GROUP_DEPTH]>>();
         let scene_color: &metal::TextureRef = if use_offscreen {
@@ -2288,6 +2304,10 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         self.renderer.sprite_atlas().clone()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/metal/scratch.rs"]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {

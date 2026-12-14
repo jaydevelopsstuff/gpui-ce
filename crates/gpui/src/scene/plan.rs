@@ -1,4 +1,4 @@
-use super::{AtlasTextureId, BatchIterator, FilterBoundary, Scene};
+use super::{AtlasTextureId, BatchIterator, DrawOrder, FilterBoundary, Scene};
 use smallvec::SmallVec;
 use std::ops::Range;
 
@@ -46,6 +46,8 @@ pub struct ScenePlanRequirements {
     pub uses_path_target: bool,
     pub uses_offscreen_target: bool,
     pub uses_blur_target: bool,
+    /// A backdrop inside an opacity group needs a composite of its ancestors.
+    pub uses_backdrop_snapshot: bool,
 }
 
 /// A compiled scene command stream, built by [`Scene::finish`] and shared by every renderer.
@@ -55,11 +57,15 @@ pub struct ScenePlan {
     pub(super) commands: Vec<RenderCommand>,
     requirements: ScenePlanRequirements,
     scene_lengths: SceneLengths,
+    // Sorted, disjoint spans. Replay retains the original primitives, so
+    // presentation and native backdrops must follow the plan's visibility.
+    hidden: SmallVec<[(DrawOrder, DrawOrder); 4]>,
 }
 
 impl ScenePlan {
     pub(super) fn clear(&mut self) {
         self.commands.clear();
+        self.hidden.clear();
         self.requirements = ScenePlanRequirements::default();
         self.scene_lengths = SceneLengths::default();
     }
@@ -67,14 +73,14 @@ impl ScenePlan {
     pub(super) fn build(scene: &Scene, mut commands: Vec<RenderCommand>) -> Self {
         commands.clear();
         commands.reserve(scene.len());
-        let mut matched_starts =
-            SmallVec::<[bool; 8]>::from_elem(false, scene.filter_boundaries.len());
+        let mut ends =
+            SmallVec::<[Option<usize>; 8]>::from_elem(None, scene.filter_boundaries.len());
         let mut pending_starts = SmallVec::<[usize; 4]>::new();
         for (index, boundary) in scene.filter_boundaries.iter().enumerate() {
             if boundary.is_start {
                 pending_starts.push(index);
             } else if let Some(start_index) = pending_starts.pop() {
-                matched_starts[start_index] = true;
+                ends[start_index] = Some(index);
             }
         }
 
@@ -82,12 +88,27 @@ impl ScenePlan {
         let mut isolated_depth = 0;
         let mut requirements = ScenePlanRequirements::default();
 
+        let mut hidden = SmallVec::new();
+        let mut skip_until = None;
         for batch in BatchIterator::new(scene) {
+            if let Some(end) = skip_until {
+                if matches!(batch, PrimitiveBatch::FilterBoundary(index) if index == end) {
+                    skip_until = None;
+                }
+                continue;
+            }
             match batch {
                 PrimitiveBatch::FilterBoundary(boundary_index) => {
                     let boundary = &scene.filter_boundaries[boundary_index];
                     if boundary.is_start {
-                        let target = if matched_starts[boundary_index] {
+                        let target = if let Some(end) = ends[boundary_index] {
+                            // Cull only complete groups. Unmatched starts are inline.
+                            // Painting still runs for input, focus and cached views.
+                            if boundary.opacity == 0.0 {
+                                hidden.push((boundary.order, scene.filter_boundaries[end].order));
+                                skip_until = Some(end);
+                                continue;
+                            }
                             FilterRenderTarget::Isolated(FilterTargetIndex(isolated_depth))
                         } else {
                             FilterRenderTarget::Inline
@@ -125,6 +146,15 @@ impl ScenePlan {
                 }
                 batch => {
                     if let PrimitiveBatch::BackdropFilters(range) = &batch {
+                        // Match TargetStack::inherits_backdrop. A content
+                        // filter starts a new backdrop, an opacity group inherits.
+                        requirements.uses_backdrop_snapshot |= filter_stack
+                            .iter()
+                            .rev()
+                            .find(|(_, target)| target.is_isolated())
+                            .is_some_and(|&(index, _)| {
+                                scene.filter_boundaries[index].filters.is_empty()
+                            });
                         requirements.uses_blur_target |= scene.backdrop_filters[range.clone()]
                             .iter()
                             .any(|filter| filter.max_blur_radius() > 0.0);
@@ -139,9 +169,17 @@ impl ScenePlan {
         requirements.command_count = commands.len();
         Self {
             commands,
+            hidden,
             requirements,
             scene_lengths: SceneLengths::for_scene(scene),
         }
+    }
+
+    pub(super) fn is_hidden(&self, order: DrawOrder) -> bool {
+        let index = self.hidden.partition_point(|&(_, end)| end < order);
+        self.hidden
+            .get(index)
+            .is_some_and(|&(start, _)| start <= order)
     }
 
     /// Returns the ordered rendering commands.

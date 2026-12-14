@@ -236,3 +236,103 @@ fn presentation_rearms_without_invalidating_a_view(cx: &mut crate::TestAppContex
     platform.simulate_frame_request(RequestFrameOptions::default());
     assert_eq!(platform.frame_wake_count(), wakes);
 }
+
+fn group(opacity: f32, is_start: bool) -> FilterBoundary {
+    FilterBoundary {
+        order: 0,
+        bounds: bounds(),
+        content_mask: quad().content_mask,
+        corner_radii: Corners::default(),
+        corner_smoothing: 0.,
+        filters: SmallVec::new(),
+        opacity,
+        is_start,
+    }
+}
+
+#[test]
+fn invisible_nested_group_suppresses_backdrops_and_animation_until_replayed() {
+    let start = Instant::now();
+    let mut scene = Scene::default();
+    let backdrop = BackdropFilter {
+        bounds: bounds(),
+        content_mask: quad().content_mask,
+        opacity: 1.,
+        filters: smallvec::smallvec![ScaledFilter::Blur(ScaledPixels(4.))],
+        ..Default::default()
+    };
+    scene.insert_primitive(group(0., true));
+    let child_start = scene.len();
+    scene.insert_primitive(group(0.5, true));
+    scene.insert_primitive(backdrop.clone());
+    let mut path = Path::new(Point::default()).scale(1.);
+    path.bounds = bounds();
+    path.content_mask = quad().content_mask;
+    animate(
+        &mut scene,
+        path,
+        start,
+        Geometry::Path(
+            Box::new(|_| {
+                let mut p = Path::new(Point::default());
+                p.line_to(point(px(5.), px(3.)));
+                p.line_to(point(px(1.), px(4.)));
+                p
+            }),
+            1.,
+        ),
+    );
+    scene.insert_primitive(group(0.5, false));
+    let child_end = scene.len();
+    scene.insert_primitive(group(0., false));
+    scene.finish();
+    assert!(scene.render_commands().is_empty());
+    assert_eq!(
+        *scene.render_plan().requirements(),
+        ScenePlanRequirements::default()
+    );
+    assert_eq!(scene.visible_backdrop_filters().count(), 0);
+    assert!(!scene.advance_animations(start, false));
+
+    let mut replay = Scene::default();
+    replay.replay(child_start..child_end, &scene);
+    replay.finish();
+    assert_eq!(replay.visible_backdrop_filters().count(), 1);
+    assert!(replay.advance_animations(start, false));
+    assert!(replay.render_plan().requirements().uses_path_target);
+
+    scene.clear();
+    scene.insert_primitive(backdrop);
+    scene.finish();
+    assert_eq!(scene.visible_backdrop_filters().count(), 1);
+}
+
+#[test]
+fn zero_groups_leave_siblings_fractional_opacity_and_unmatched_starts_intact() {
+    let mut scene = Scene::default();
+    scene.insert_primitive(group(0., true)); // unmatched, so inline
+    scene.insert_primitive(quad());
+    scene.insert_primitive(group(f32::EPSILON, true));
+    for _ in 0..6 {
+        scene.insert_primitive(group(0., true));
+        scene.insert_primitive(quad());
+        scene.insert_primitive(group(0., false));
+    }
+    scene.insert_primitive(quad());
+    scene.insert_primitive(group(f32::EPSILON, false));
+    scene.insert_primitive(quad());
+    scene.finish();
+    let req = scene.render_plan().requirements();
+    assert_eq!(
+        (req.isolated_filter_count, req.isolated_target_count),
+        (1, 1)
+    );
+    let ranges: Vec<_> = scene
+        .batches()
+        .filter_map(|batch| match batch {
+            PrimitiveBatch::Quads { range, .. } => Some(range),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ranges, [0..1, 7..8, 8..9]);
+}
