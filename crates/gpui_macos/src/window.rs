@@ -833,7 +833,17 @@ unsafe fn apply_simple_fullscreen_plan(
     }
 }
 
+/// Main-thread only. Requests made by GPUI during delivery keep the existing
+/// subscription alive. A parked window needs just one main-queue wakeup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameDemand {
+    Parked,
+    Requested,
+    Delivering,
+}
+
 struct MacWindowState {
+    frame_demand: Rc<Cell<FrameDemand>>,
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
@@ -1032,6 +1042,7 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        self.frame_demand.set(FrameDemand::Requested);
         if self.released {
             return;
         }
@@ -1050,10 +1061,15 @@ impl MacWindowState {
             return;
         };
         let data = self.native_view.as_ptr() as *mut c_void;
-        self.frame_source
+        if self
+            .frame_source
             .get_or_insert_with(|| WindowFrameSource::new(data, step))
             .start(display_id)
-            .log_err();
+            .log_err()
+            .is_none()
+        {
+            self.frame_demand.set(FrameDemand::Parked);
+        }
     }
 
     /// Puts back the frame callback taken out to run, unless the window was
@@ -1187,7 +1203,7 @@ impl MacWindowState {
 
 unsafe impl Send for MacWindowState {}
 
-pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>, MainThreadMarker);
+pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>, MainThreadMarker, Rc<dyn Fn()>);
 
 impl MacWindow {
     pub fn open(
@@ -1322,7 +1338,10 @@ impl MacWindow {
             let native_view: ObjcId = msg_send![native_view, initWithFrame: content_bounds];
             assert!(!native_view.is_null());
 
+            let demand = Rc::new(Cell::new(FrameDemand::Parked));
+            let executor = foreground_executor.clone();
             let state = Arc::new(Mutex::new(MacWindowState {
+                frame_demand: demand.clone(),
                 handle,
                 foreground_executor,
                 background_executor,
@@ -1377,7 +1396,31 @@ impl MacWindow {
                 accesskit_adapter: None,
                 sheet_parent: None,
             }));
-            let mut window = Self(state, marker);
+            let weak = Arc::downgrade(&state);
+            let wake = Rc::new(move || {
+                if demand.replace(FrameDemand::Requested) != FrameDemand::Parked {
+                    return;
+                }
+                // Effect flushing can run inside an AppKit callback holding the
+                // state lock. Subscribe after unwinding, without owning the window.
+                let weak = weak.clone();
+                executor
+                    .spawn(async move {
+                        if let Some(state) = weak.upgrade() {
+                            let mut state = state.lock();
+                            if state.frame_demand.get() == FrameDemand::Requested
+                                && !state
+                                    .frame_source
+                                    .as_ref()
+                                    .is_some_and(WindowFrameSource::is_running)
+                            {
+                                state.start_display_link();
+                            }
+                        }
+                    })
+                    .detach();
+            });
+            let mut window = Self(state, marker, wake);
 
             set_window_state_ivar(
                 native_window,
@@ -2160,6 +2203,14 @@ impl PlatformWindow for MacWindow {
         unsafe { window.styleMask().contains(NSWindowStyleMask::FullScreen) }
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        Some(self.2.clone())
+    }
+
+    fn schedule_frame(&self) {
+        (self.2)();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
     }
@@ -2279,6 +2330,7 @@ impl PlatformWindow for MacWindow {
         #[cfg(feature = "wgpu")]
         if this.renderer.draw(scene) {
             this.force_render_pending = true;
+            self.schedule_frame();
         }
         #[cfg(not(feature = "wgpu"))]
         this.renderer.draw(scene);
@@ -3576,11 +3628,26 @@ extern "C" fn step(view: *mut c_void) {
         let window_state = get_window_state(&*view);
         let mut lock = window_state.lock();
 
+        // Ignore a dispatch already queued at occlusion, teardown or idle.
+        if !lock
+            .frame_source
+            .as_ref()
+            .is_some_and(WindowFrameSource::is_running)
+            || lock.frame_demand.get() != FrameDemand::Requested
+        {
+            return;
+        }
         if let Some(mut callback) = lock.request_frame_callback.take() {
+            lock.frame_demand.set(FrameDemand::Delivering);
             let request = lock.next_frame_request();
             drop(lock);
             callback(request);
-            window_state.lock().restore_request_frame_callback(callback);
+            let mut lock = window_state.lock();
+            lock.restore_request_frame_callback(callback);
+            if lock.frame_demand.get() == FrameDemand::Delivering {
+                lock.frame_demand.set(FrameDemand::Parked);
+                lock.stop_display_link();
+            }
         }
     }
 }

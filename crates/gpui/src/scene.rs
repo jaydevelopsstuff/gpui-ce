@@ -16,6 +16,11 @@ use std::{
     slice,
 };
 
+mod animation;
+use animation::Binding;
+pub use animation::SceneAnimation;
+pub(crate) use animation::{AnimatedPrimitive, Geometry};
+use std::rc::Rc;
 mod plan;
 pub use plan::*;
 mod abi;
@@ -75,6 +80,7 @@ pub struct Scene {
     surface_opacities: Vec<f32>,
     pub backdrop_filters: Vec<BackdropFilter>,
     pub filter_boundaries: Vec<FilterBoundary>,
+    animations: Vec<Binding>,
     render_plan: ScenePlan,
     is_finished: bool,
 }
@@ -97,6 +103,7 @@ impl Scene {
         self.surface_opacities.clear();
         self.backdrop_filters.clear();
         self.filter_boundaries.clear();
+        self.animations.clear();
         self.render_plan.clear();
         self.is_finished = false;
     }
@@ -134,7 +141,14 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let mut primitive = primitive.into();
+        self.insert(primitive.into(), None);
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        mut primitive: Primitive,
+        animation: Option<Rc<AnimatedPrimitive>>,
+    ) {
         self.is_finished = false;
 
         // Cached glyph batches may have been recorded outside isolation. The monochrome
@@ -155,8 +169,9 @@ impl Scene {
 
         // A transformed sprite is ordered by where it lands, not by its untransformed
         // bounds, or a rotated corner could draw under what it overlaps.
-        let clipped_bounds = primitive
-            .transformed_bounds()
+        let clipped_bounds = animation
+            .as_ref()
+            .map_or_else(|| primitive.transformed_bounds(), |a| a.bounds)
             .intersect(&primitive.content_mask().bounds);
 
         // Isolation boundaries stay paired even when their clipped region is empty.
@@ -168,7 +183,21 @@ impl Scene {
             return;
         }
 
-        let order = if is_filter_boundary {
+        let animated = animation.is_some();
+        let order = if let Some(animation) = animation {
+            // An unambiguous key survives sorting, including inside a paint layer.
+            // Reserve the entire sweep so a later pose cannot change overlap.
+            let order = self.primitive_bounds.insert_above_all(clipped_bounds);
+            self.layer_stack.fill(None);
+            self.primitive_bounds.set_order_floor(order + 1);
+            self.animations.push(Binding {
+                animation,
+                order,
+                index: 0,
+                active: true,
+            });
+            order
+        } else if is_filter_boundary {
             let order_bounds = if clipped_bounds.is_empty() {
                 *primitive.bounds()
             } else {
@@ -237,14 +266,21 @@ impl Scene {
             }
         }
 
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.paint_operations.push(if animated {
+            PaintOperation::Animated(primitive, self.animations.len() - 1)
+        } else {
+            PaintOperation::Primitive(primitive)
+        });
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Animated(primitive, index) => self.insert(
+                    primitive.clone(),
+                    Some(prev_scene.animations[*index].animation.clone()),
+                ),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -273,6 +309,7 @@ impl Scene {
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
         let commands = std::mem::take(&mut self.render_plan.commands);
         self.render_plan = ScenePlan::build(self, commands);
+        self.bind_animations();
         self.is_finished = true;
     }
 
@@ -385,6 +422,7 @@ pub(crate) enum PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Animated(Primitive, usize),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }

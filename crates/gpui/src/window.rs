@@ -1359,6 +1359,8 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    // Presentation demand is independent of view invalidation and frame_pending.
+    scene_animating: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1606,6 +1608,7 @@ impl Window {
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let scene_animating = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1765,6 +1768,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let scene_animating = scene_animating.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -1789,6 +1793,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     return;
                 }
                 // Take the deferred flag first: `||` short-circuits, and leaving
@@ -1805,7 +1810,8 @@ impl Window {
                 // - Thermal pressure (Serious/Critical): cap to ~60fps
                 // - Inactive window (not focused): cap to ~30fps to save energy
                 let min_frame_interval = if request_frame_options.require_presentation
-                    || (!request_frame_options.force_render
+                    || (!force_render
+                        && !scene_animating.get()
                         && next_frame_callbacks.borrow().is_empty())
                 {
                     None
@@ -1854,9 +1860,11 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
+                let sustain = input_rate_tracker.borrow().is_high_rate();
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                    || scene_animating.get()
+                    || sustain;
 
                 if invalidator.is_dirty() || force_render {
                     measure("frame duration", || {
@@ -1881,7 +1889,8 @@ impl Window {
 
                 handle
                     .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
+                        if sustain
+                            || window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                         {
                             window.platform_window.schedule_frame();
@@ -1894,7 +1903,11 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
+                if sustain
+                    || scene_animating.get()
+                    || invalidator.is_dirty()
+                    || !next_frame_callbacks.borrow().is_empty()
+                {
                     invalidator.wake_platform();
                 }
             }
@@ -2113,6 +2126,7 @@ impl Window {
             active,
             hovered,
             needs_present,
+            scene_animating,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -2725,7 +2739,7 @@ impl Window {
 
     /// Whether the window will draw another frame by itself: something
     /// changed since its last frame, or a callback waits for the next one
-    /// (an animation's). False once what it shows has come to rest.
+    /// (an animation's). Presentation-only animation never blocks layout settlement.
     pub fn frame_pending(&self) -> bool {
         self.invalidator.is_dirty() || !self.next_frame_callbacks.borrow().is_empty()
     }
@@ -3353,6 +3367,11 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        self.scene_animating.set(
+            self.rendered_frame
+                .scene
+                .advance_animations(Instant::now(), cx.reduce_motion()),
+        );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -3446,13 +3465,23 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        if self.scene_animating.get() && !self.needs_present.get() {
+            self.scene_animating.set(
+                self.rendered_frame
+                    .scene
+                    .advance_animations(Instant::now(), false),
+            );
+        }
         self.platform_window.draw(&self.rendered_frame.scene);
+        if self.scene_animating.get() {
+            self.platform_window.schedule_frame();
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
             Instant::now(),
             self.active.get(),
-            !self.next_frame_callbacks.borrow().is_empty(),
+            self.scene_animating.get() || !self.next_frame_callbacks.borrow().is_empty(),
         );
         self.needs_present.set(false);
         profiling::finish_frame!();
@@ -4844,22 +4873,7 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
-        let quad = Quad {
-            order: 0,
-            bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
-            background: quad.background,
-            border_color: quad.border_color,
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
-            border_widths: snapped_border_widths,
-            border_style: quad.border_style,
-            border_dashed_length: quad.border_dashed_length,
-            border_dashed_gap: quad.border_dashed_gap,
-            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
-        };
+        let quad = self.scaled_quad(quad);
 
         if !quad.background.is_transparent() {
             self.insert_painted(quad);
@@ -4911,6 +4925,114 @@ impl Window {
                 });
             }
         }
+    }
+
+    fn scaled_quad(&self, quad: PaintQuad) -> Quad {
+        let snapped_bounds = self.snap_bounds(quad.bounds);
+        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        Quad {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: quad.background,
+            border_color: quad.border_color,
+            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            border_widths: snapped_border_widths,
+            border_style: quad.border_style,
+            border_dashed_length: quad.border_dashed_length,
+            border_dashed_gap: quad.border_dashed_gap,
+            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
+            padding: 0,
+        }
+    }
+
+    fn insert_animated(
+        &mut self,
+        primitive: impl Into<Primitive>,
+        animation: crate::AnimatedPrimitive,
+    ) {
+        let mut primitive = primitive.into();
+        if self.element_fade < 1.0 {
+            primitive.fade(self.element_fade);
+        }
+        self.next_frame
+            .scene
+            .insert(primitive, Some(Rc::new(animation)));
+    }
+
+    /// Animate the bounds of a filled quad inside its original rectangle.
+    /// The sampler receives eased progress and must only compute geometry.
+    pub fn paint_animated_quad(
+        &mut self,
+        quad: PaintQuad,
+        timing: crate::SceneAnimation,
+        sample: impl Fn(f32) -> Bounds<Pixels> + Send + Sync + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let quad = self.scaled_quad(quad);
+        self.insert_animated(
+            quad,
+            crate::AnimatedPrimitive {
+                timing,
+                bounds: quad.bounds,
+                geometry: crate::Geometry::Quad(Box::new(move |t| sample(t).scale(scale))),
+            },
+        );
+    }
+
+    /// Animate a path inside fixed paint bounds, without re-running layout
+    /// or view code. Only the path's vertices are read from each sample.
+    pub fn paint_animated_path(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        color: impl Into<Background>,
+        timing: crate::SceneAnimation,
+        sample: impl Fn(f32) -> Path<Pixels> + Send + Sync + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let mut path = Path::new(bounds.origin);
+        path.bounds = bounds;
+        path.content_mask = self.content_mask();
+        path.content_mask.bounds = path.content_mask.bounds.intersect(&bounds);
+        path.color = color.into();
+        self.insert_animated(
+            path.scale(scale),
+            crate::AnimatedPrimitive {
+                timing,
+                bounds: bounds.scale(scale),
+                geometry: crate::Geometry::Path(Box::new(sample), scale),
+            },
+        );
+    }
+
+    /// Reveal an already tessellated path by animating its clip. The sampler
+    /// returns a window-relative rectangle inside the current content mask.
+    pub fn paint_path_with_animated_clip(
+        &mut self,
+        mut path: Path<Pixels>,
+        color: impl Into<Background>,
+        timing: crate::SceneAnimation,
+        sample: impl Fn(f32) -> Bounds<Pixels> + Send + Sync + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        path.content_mask = self.content_mask();
+        path.color = color.into();
+        let path = path.scale(scale);
+        let mask = path.content_mask.bounds;
+        let bounds = path.bounds;
+        self.insert_animated(
+            path,
+            crate::AnimatedPrimitive {
+                timing,
+                bounds,
+                geometry: crate::Geometry::Clip(Box::new(move |t| {
+                    sample(t).scale(scale).intersect(&mask)
+                })),
+            },
+        );
     }
 
     /// Paint the given `Path` into the scene for the next frame at the current z-index.
@@ -5177,9 +5299,23 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         path: SharedString,
+        data: Option<&[u8]>,
+        transformation: TransformationMatrix,
+        color: Hsla,
+        cx: &App,
+    ) -> Result<()> {
+        self.paint_svg_with_rotation(bounds, path, data, transformation, color, None, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_svg_with_rotation(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        path: SharedString,
         mut data: Option<&[u8]>,
         transformation: TransformationMatrix,
         color: Hsla,
+        rotation: Option<Duration>,
         cx: &App,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
@@ -5221,7 +5357,7 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
-        self.insert_painted(MonochromeSprite {
+        let sprite = MonochromeSprite {
             order: 0,
             padding: 0,
             bounds: final_bounds,
@@ -5229,7 +5365,33 @@ impl Window {
             color: color.into(),
             tile,
             transformation,
-        });
+        };
+        if let Some(period) = rotation.filter(|period| !period.is_zero() && !cx.reduce_motion()) {
+            let center = bounds.center();
+            let extent = transformation.transform_bounds(final_bounds);
+            let dx = (extent.left() - center.x)
+                .0
+                .abs()
+                .max((extent.right() - center.x).0.abs());
+            let dy = (extent.top() - center.y)
+                .0
+                .abs()
+                .max((extent.bottom() - center.y).0.abs());
+            let diameter = ScaledPixels(2.0 * dx.hypot(dy));
+            self.insert_animated(
+                sprite,
+                crate::AnimatedPrimitive {
+                    timing: crate::SceneAnimation::repeating(cx, Motion::new(period)),
+                    bounds: Bounds::centered_at(center, size(diameter, diameter)),
+                    geometry: crate::Geometry::Rotate {
+                        base: transformation,
+                        center,
+                    },
+                },
+            );
+        } else {
+            self.insert_painted(sprite);
+        }
 
         Ok(())
     }
@@ -8988,7 +9150,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Platforms that stop requesting frames for idle windows (currently web)
+    /// Platforms that stop requesting frames for idle windows (macOS and web)
     /// rely on the frame waker firing whenever frame demand arises; a demand
     /// source that skips the waker shows up there as a window that silently
     /// stops repainting until unrelated activity wakes it.

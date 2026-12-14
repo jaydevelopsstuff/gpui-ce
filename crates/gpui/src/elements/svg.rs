@@ -21,6 +21,10 @@ pub struct Svg {
     /// This affects rendering only, without changing the hitbox or layout of the element.
     #[setters(generate, rename = "with_transformation", strip_option)]
     transformation: Option<Transformation>,
+    /// Rotate clockwise about the element center once per period at presentation
+    /// time. Honors reduced motion and leaves layout and hit testing unchanged.
+    #[setters(generate, rename = "with_repeating_rotation", strip_option)]
+    rotation: Option<std::time::Duration>,
     /// Set the path to the SVG file for this element.
     #[setters(generate, strip_option, into)]
     path: Option<SharedString>,
@@ -37,6 +41,7 @@ pub fn svg() -> Svg {
     Svg {
         interactivity: Interactivity::new(),
         transformation: None,
+        rotation: None,
         path: None,
         external_path: None,
         data: None,
@@ -139,12 +144,13 @@ impl Element for Svg {
                 if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
                     if let Some(color) = style.text.color {
                         window
-                            .paint_svg(
+                            .paint_svg_with_rotation(
                                 bounds,
                                 path.clone(),
                                 Some(&**data),
                                 transformation,
                                 color,
+                                self.rotation,
                                 cx,
                             )
                             .log_err();
@@ -160,18 +166,27 @@ impl Element for Svg {
                     };
 
                     window
-                        .paint_svg(
+                        .paint_svg_with_rotation(
                             bounds,
                             path.clone(),
                             Some(&bytes),
                             transformation,
                             color,
+                            self.rotation,
                             cx,
                         )
                         .log_err();
                 } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
                     window
-                        .paint_svg(bounds, path.clone(), None, transformation, color, cx)
+                        .paint_svg_with_rotation(
+                            bounds,
+                            path.clone(),
+                            None,
+                            transformation,
+                            color,
+                            self.rotation,
+                            cx,
+                        )
                         .log_err();
                 }
             },

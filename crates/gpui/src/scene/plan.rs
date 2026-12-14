@@ -154,6 +154,39 @@ impl ScenePlan {
         &self.requirements
     }
 
+    /// Tessellating a moving stroke can change the vertex count, including
+    /// crossing zero. The primitive ranges and filter targets stay fixed.
+    pub(super) fn resize_path(&mut self, index: usize, old: usize, new: usize) {
+        for command in &mut self.commands {
+            let RenderCommand::Batch(PrimitiveBatch::Paths {
+                range,
+                rasterization_vertex_count: count,
+                sprite_count,
+            }) = command
+            else {
+                continue;
+            };
+            if !range.contains(&index) {
+                continue;
+            }
+            let requirements = &mut self.requirements;
+            requirements.path_rasterization_vertex_count =
+                requirements.path_rasterization_vertex_count - old + new;
+            requirements.uses_path_target = requirements.path_rasterization_vertex_count != 0;
+            if *count == 0 {
+                requirements.path_sprite_count += *sprite_count;
+                requirements.instance_batch_count += 2;
+            }
+            *count = *count - old + new;
+            if *count == 0 {
+                requirements.path_sprite_count -= *sprite_count;
+                requirements.instance_batch_count -= 2;
+            }
+            return;
+        }
+        unreachable!("a finished scene batches every path");
+    }
+
     pub(super) fn assert_matches(&self, scene: &Scene) {
         debug_assert_eq!(
             self.scene_lengths,
